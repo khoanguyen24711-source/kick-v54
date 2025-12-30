@@ -1,0 +1,193 @@
+#include <LovyanGFX.hpp>
+#include <IRremoteESP8266.h>
+#include <IRrecv.h>
+#include <IRsend.h>
+#include <IRutils.h>
+#include <WiFi.h>
+#include <vector>
+
+const uint16_t kSendPin = 25;
+const uint16_t kRecvPin = 32;
+
+IRrecv irrecv(kRecvPin);
+IRsend irsend(kSendPin);
+decode_results results;
+
+struct IRData {
+  String name; uint64_t kick; uint64_t pwr; uint64_t vUp; uint64_t vDown; uint16_t bits; decode_type_t type;
+};
+std::vector<IRData> irList;
+
+int currentTab = 0; 
+int selectedMaker = -1;
+int scrollY = 0;
+int lastTouchY = -1;
+String broMessage = "V27 FUSION READY!";
+
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 _p; lgfx::Bus_SPI _b; lgfx::Light_PWM _l; lgfx::Touch_XPT2046 _t;
+public:
+  LGFX() {
+    { auto c = _b.config(); c.spi_host = HSPI_HOST; c.pin_sclk = 14; c.pin_mosi = 13; c.pin_miso = 12; c.pin_dc = 2; _b.config(c); _p.setBus(&_b); }
+    { auto c = _p.config(); c.pin_cs = 15; c.pin_rst = 4; c.panel_width = 320; c.panel_height = 480; _p.config(c); }
+    { auto c = _l.config(); c.pin_bl = 27; _l.config(c); _p.setLight(&_l); }
+    { auto c = _t.config(); c.pin_cs = 33; c.spi_host = HSPI_HOST; c.bus_shared = true; c.x_min = 0; c.x_max = 319; c.y_min = 0; c.y_max = 479; _t.config(c); _p.setTouch(&_t); }
+    setPanel(&_p);
+  }
+};
+LGFX lcd;
+
+void drawBlobman(int x, int y) {
+  lcd.fillRect(x-40, y-80, 80, 15, TFT_WHITE);
+  lcd.fillRect(x-40, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x+25, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x-40, y, 80, 15, TFT_WHITE);
+  lcd.setTextSize(2);
+  lcd.drawString("^ ^", x-15, y-45);
+  lcd.drawString(" ◡ ", x-15, y-20);
+}
+
+void drawUI() {
+  lcd.startWrite();
+  lcd.fillScreen(TFT_BLACK);
+  lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+
+  if (currentTab == 0) { // HOME
+    lcd.drawCenterString("V27 FUSION SYSTEM", 160, 10);
+    drawBlobman(100, 250);
+    lcd.drawRect(210, 60, 100, 60, TFT_WHITE); lcd.drawCenterString("IR SCAN", 260, 85);
+    lcd.drawRect(210, 140, 100, 60, TFT_WHITE); lcd.drawCenterString("WF SCAN", 260, 165);
+    lcd.drawRect(210, 220, 100, 60, TFT_WHITE); lcd.drawCenterString("KICK TAB", 260, 245);
+  } 
+  else if (currentTab == 1) { // LIST (右寄せボタン)
+    lcd.drawCenterString("[ SELECT MAKER ]", 160, 10);
+    // スクロールエリアのガイドライン
+    lcd.drawFastVLine(115, 40, 370, TFT_DARKGREY);
+    lcd.setTextSize(1);
+    lcd.drawString("SCROLL AREA", 10, 50);
+    lcd.setTextSize(2);
+
+    for (int i = 0; i < (int)irList.size(); i++) {
+      int itemY = 60 + (i * 70) + scrollY;
+      if (itemY > -40 && itemY < 410) {
+        // ボタンを右側に配置 (x=125〜310)
+        lcd.drawRect(125, itemY, 185, 60, TFT_WHITE);
+        lcd.drawCenterString(irList[i].name, 217, itemY + 22);
+      }
+    }
+  } 
+  else if (currentTab == 2) { // REMOTE
+    IRData &m = irList[selectedMaker];
+    lcd.drawCenterString(m.name + " MENU", 160, 10);
+    lcd.fillRect(20, 60, 280, 80, TFT_RED); lcd.drawCenterString("BLOBMAN KICK", 160, 90);
+    lcd.drawRect(20, 160, 280, 60, TFT_WHITE); lcd.drawCenterString("POWER ON/OFF", 160, 180);
+    lcd.drawRect(20, 240, 130, 80, TFT_WHITE); lcd.drawCenterString("VOL +", 85, 270);
+    lcd.drawRect(170, 240, 130, 80, TFT_WHITE); lcd.drawCenterString("VOL -", 235, 270);
+  }
+  else if (currentTab == 3) { // WIFI
+    lcd.drawCenterString("[ WIFI SCAN ]", 160, 10);
+    int n = WiFi.scanNetworks();
+    for (int i = 0; i < n && i < 10; ++i) {
+      lcd.drawString(WiFi.SSID(i).substring(0, 15) + " [" + String(WiFi.RSSI(i)) + "]", 10, 60 + (i * 35));
+    }
+  }
+
+  lcd.fillRect(0, 410, 320, 70, TFT_BLACK);
+  lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+  if (currentTab != 0) {
+    lcd.drawRect(210, 420, 100, 50, TFT_WHITE); lcd.drawCenterString("BACK", 260, 435);
+  }
+  lcd.drawString("bro: " + broMessage, 10, 455);
+  lcd.endWrite();
+}
+
+void waitRelease() {
+  uint16_t tx, ty;
+  while (lcd.getTouch(&tx, &ty)) { delay(10); }
+}
+
+void setup() {
+  irrecv.enableIRIn(); irsend.begin();
+  WiFi.mode(WIFI_STA); WiFi.disconnect();
+
+  // v52 リスト
+  irList.push_back({"SONY", 0xA90, 0xA80, 0x490, 0xC90, 12, SONY});
+  irList.push_back({"PANASONIC", 0x40040100BCBD, 0x40040100BCBD, 0x400401000405, 0x400401008485, 48, PANASONIC});
+  irList.push_back({"SHARP", 0x41A2, 0x41A2, 0x4222, 0x4122, 15, SHARP});
+  irList.push_back({"SAMSUNG", 0xE0E040BF, 0xE0E040BF, 0xE0E0E01F, 0xE0E0D12E, 32, SAMSUNG});
+  irList.push_back({"LG", 0x20DF10EF, 0x20DF10EF, 0x20DF40BF, 0x20DFC03F, 32, NEC});
+  irList.push_back({"TOSHIBA", 0x2FD807F, 0x2FD807F, 0x2FD58A7, 0x2FD7887, 32, NEC});
+  irList.push_back({"HISENSE", 0xFDB04F, 0xFD0BF4, 0xFD22DD, 0xFDC23D, 32, NEC});
+
+  lcd.init();
+  lcd.setRotation(0);
+  uint16_t cal[8] = { 250, 3600, 250, 250, 3600, 3600, 3600, 250 };
+  lcd.setTouchCalibrate(cal);
+  drawUI();
+}
+
+void loop() {
+  uint16_t tx, ty;
+  if (lcd.getTouch(&tx, &ty)) {
+    if (currentTab != 0 && tx >= 210 && tx <= 310 && ty >= 420 && ty <= 470) {
+      currentTab = 0; scrollY = 0; drawUI(); waitRelease(); return;
+    }
+
+    if (currentTab == 0) {
+      if (tx >= 210 && ty >= 60 && ty <= 120) { // IR SCAN
+        broMessage = "SCANNING..."; drawUI();
+        unsigned long s = millis();
+        while(millis() - s < 5000) {
+          if (irrecv.decode(&results)) {
+            irList.push_back({"NEW_SIG", results.value, 0, 0, 0, (uint16_t)results.bits, results.decode_type});
+            broMessage = "CAPTURED!"; drawUI(); delay(500); break;
+          }
+        }
+        irrecv.resume(); drawUI(); waitRelease();
+      } 
+      else if (tx >= 210 && ty >= 140 && ty <= 200) { currentTab = 3; drawUI(); waitRelease(); }
+      else if (tx >= 210 && ty >= 220 && ty <= 280) { currentTab = 1; scrollY = 0; drawUI(); waitRelease(); }
+    } 
+    else if (currentTab == 1) { // LIST (スクロールと選択の分離)
+      // 左側エリア (tx < 120) はスクロール専用
+      if (tx < 120) {
+        if (lastTouchY != -1) {
+          int diff = ty - lastTouchY;
+          if (abs(diff) > 2) {
+            scrollY += diff;
+            int maxScroll = -((int)irList.size() * 70 - 300);
+            if (scrollY > 0) scrollY = 0;
+            if (scrollY < maxScroll && maxScroll < 0) scrollY = maxScroll;
+            drawUI();
+          }
+        }
+        lastTouchY = ty;
+      } 
+      // 右側エリア (tx >= 120) はボタン選択
+      else {
+        for (int i = 0; i < (int)irList.size(); i++) {
+          int itemY = 60 + (i * 70) + scrollY;
+          if (tx >= 125 && tx <= 310 && ty >= itemY && ty <= itemY + 60) {
+            selectedMaker = i; currentTab = 2; lastTouchY = -1; drawUI(); waitRelease(); return;
+          }
+        }
+      }
+    } 
+    else if (currentTab == 2) { // REMOTE
+      IRData &m = irList[selectedMaker]; uint64_t code = 0;
+      if (tx >= 20 && tx <= 300 && ty >= 60 && ty <= 140) { code = m.kick; broMessage = "KICK!!"; }
+      else if (tx >= 20 && tx <= 300 && ty >= 160 && ty <= 220) { code = m.pwr; broMessage = "POWER"; }
+      else if (tx >= 20 && tx <= 150 && ty >= 240 && ty <= 320) { code = m.vUp; broMessage = "VOL+"; }
+      else if (tx >= 170 && tx <= 300 && ty >= 240 && ty <= 320) { code = m.vDown; broMessage = "VOL-"; }
+
+      if (code > 0) {
+        irsend.send(m.type, code, m.bits);
+        irrecv.enableIRIn();
+        delay(250); drawUI();
+      }
+    }
+  } else {
+    lastTouchY = -1;
+  }
+  delay(5);
+}
